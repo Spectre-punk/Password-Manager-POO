@@ -4,14 +4,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import clipboard.Clipboard;
+import clipboard.WaylandClipboard;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import model.Gestor;
+import util.SecretWiper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -21,13 +27,18 @@ class MainTest {
 
     private static final String MASTER_PASSWORD = "Master-Pass-123!";
 
+    private RecordingClipboard clipboard;
+
     @BeforeEach
     void forceFallbackInput() {
         Main.setConsoleEnabled(false);
+        clipboard = new RecordingClipboard();
+        Main.setClipboardFactory(() -> clipboard);
     }
 
     @AfterEach
     void lockVault() {
+        Main.setClipboardFactory(WaylandClipboard::new);
         Gestor.getInstancia().lock();
     }
 
@@ -68,7 +79,10 @@ class MainTest {
                 "1",
                 "0");
         assertEquals(0, viewing.exitCode(), viewing.stderr());
-        assertTrue(viewing.stdout().contains("Password: s3cret"));
+        assertFalse(viewing.stdout().contains("s3cret"),
+                "viewing must not print the password");
+        assertTrue(viewing.stdout().contains("Password copied to clipboard"));
+        assertTrue(clipboard.copied.contains("s3cret"));
 
         // The credential survives a further restart unchanged.
         Result relisting = runCli(vault,
@@ -135,7 +149,68 @@ class MainTest {
                 "1",
                 "0");
         assertEquals(0, newPasswordRun.exitCode(), newPasswordRun.stderr());
-        assertTrue(newPasswordRun.stdout().contains("Password: hunter2"));
+        assertFalse(newPasswordRun.stdout().contains("hunter2"),
+                "viewing must not print the password");
+        assertTrue(newPasswordRun.stdout().contains("Password copied to clipboard"));
+        assertTrue(clipboard.copied.contains("hunter2"));
+    }
+
+    @Test
+    void generatedPasswordIsCopiedWithoutBeingPrinted(@TempDir Path dir) throws Exception {
+        Path vault = dir.resolve("boveda.json");
+        assertEquals(0, runCli(vault,
+                "alice",
+                MASTER_PASSWORD,
+                MASTER_PASSWORD,
+                "5").exitCode());
+
+        Result added = runCli(vault,
+                MASTER_PASSWORD,
+                "1",
+                "github",
+                "alice",
+                "work account",
+                "y",
+                "5");
+
+        assertEquals(0, added.exitCode(), added.stderr());
+        assertTrue(added.stdout().contains("Credential added and saved"));
+        assertTrue(added.stdout().contains("Password copied to clipboard"));
+        assertFalse(added.stdout().contains("Generated password"));
+        assertEquals(1, clipboard.copied.size());
+        String generated = clipboard.copied.get(0);
+        assertEquals(18, generated.length());
+        assertEquals('-', generated.charAt(4));
+        assertEquals('-', generated.charAt(9));
+        assertEquals('-', generated.charAt(14));
+    }
+
+    @Test
+    void clipboardFailureNeverFallsBackToPlaintext(@TempDir Path dir) throws Exception {
+        Path vault = dir.resolve("boveda.json");
+        assertEquals(0, runCli(vault,
+                "alice",
+                MASTER_PASSWORD,
+                MASTER_PASSWORD,
+                "1",
+                "github",
+                "alice",
+                "work account",
+                "n",
+                "s3cret",
+                "5").exitCode());
+
+        Main.setClipboardFactory(FailingClipboard::new);
+        Result viewing = runCli(vault,
+                MASTER_PASSWORD,
+                "3",
+                "1",
+                "0");
+
+        assertEquals(0, viewing.exitCode(), viewing.stderr());
+        assertFalse(viewing.stdout().contains("s3cret"));
+        assertFalse(viewing.stderr().contains("s3cret"));
+        assertTrue(viewing.stderr().contains("Clipboard error"));
     }
 
     private static Result runCli(Path vault, String... lines) {
@@ -168,5 +243,35 @@ class MainTest {
     }
 
     private record Result(int exitCode, String stdout, String stderr) {
+    }
+
+    private static final class FailingClipboard implements Clipboard {
+
+        @Override
+        public void copy(char[] secret) throws IOException {
+            SecretWiper.wipe(secret);
+            throw new IOException("Wayland clipboard unavailable");
+        }
+
+        @Override
+        public void close() {
+            // Nothing to release in the test implementation.
+        }
+    }
+
+    private static final class RecordingClipboard implements Clipboard {
+
+        private final List<String> copied = new ArrayList<>();
+
+        @Override
+        public void copy(char[] secret) {
+            copied.add(new String(secret));
+            SecretWiper.wipe(secret);
+        }
+
+        @Override
+        public void close() {
+            // Nothing to release in the test implementation.
+        }
     }
 }

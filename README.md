@@ -30,7 +30,7 @@ In plain terms:
    never stored.
 3. **You manage credentials.** From a text menu you can add a credential (service,
    username, notes, password), list the stored entries without revealing
-   passwords, or view one entry's full details.
+   passwords, or copy one entry's password to the Wayland clipboard.
 4. **You save and exit.** Saving re-encrypts the credential list, signs the
    payload and writes the file atomically; exiting wipes the session key and
    decrypted credentials from memory.
@@ -51,14 +51,14 @@ is the intended trade-off for a local, offline manager.
 | Password authentication | Three-move Schnorr proof; no password hash is stored |
 | Add credential | Service, username, notes, optional generated password |
 | List credentials | Shows service, username and notes; never the password |
-| View credential | Shows full details for one selected entry, including its password |
+| View credential | Shows full details and copies the selected password to the clipboard |
 | Password generator | `SecureRandom`, 15 characters plus `-` separators |
 | Master-password rotation | Re-encrypts private keys and re-wraps the DEK, keeps the credentials blob |
 | Secure input | `System.console().readPassword()` with a `Scanner` fallback |
 | Atomic persistence | Temporary file + atomic rename, owner-only permissions on POSIX |
 | Memory hygiene | Secrets held as `char[]`/`byte[]`, wiped on lock/exit where possible |
 | Standalone evidence | Three executable classes for IND1, IND2 and IND3 |
-| Automated tests | 63 JUnit 5 tests, including abuse scenarios |
+| Automated tests | 65 JUnit 5 tests, including abuse scenarios |
 
 ---
 
@@ -68,6 +68,8 @@ is the intended trade-off for a local, offline manager.
 
 * JDK **21** or newer (`java -version`)
 * Maven **3.9+** (`mvn -version`)
+* For clipboard support: a Wayland session (Fedora Sway) with `wl-clipboard`
+  installed (`wl-copy` and `wl-paste` in `PATH`)
 
 ### Run the tests
 
@@ -75,7 +77,7 @@ is the intended trade-off for a local, offline manager.
 mvn clean test
 ```
 
-Expected: **63 tests, 0 failures, 0 errors**.
+Expected: **65 tests, 0 failures, 0 errors**.
 
 ### Run the application
 
@@ -163,9 +165,10 @@ Password: ********
 Credential added and saved.
 ```
 
-If you answer `y`, the program generates a password, prints it so you can copy
-it, and stores it without asking you to type one. Each added credential is saved
-immediately, so unsaved changes cannot be lost.
+If you answer `y`, the program generates a password, stores it without asking
+you to type one, and copies it to the Wayland clipboard instead of printing it.
+The clipboard is cleared after 20 seconds or when the program exits. Each added
+credential is saved immediately, so unsaved changes cannot be lost.
 
 #### Option 2 — List credentials
 
@@ -178,8 +181,12 @@ Only metadata is shown; stored passwords are never printed by the list command.
 
 #### Option 3 — View credential
 
-Select an entry by number to print its service, username, notes and password.
-The password is copied into a temporary `char[]`, printed, and then wiped.
+Select an entry by number to print its service, username and notes. The
+password is copied to the Wayland clipboard, never printed, and wiped from the
+temporary `char[]` after the copy. The clipboard is cleared after 20 seconds or
+when the program exits. Clipboard contents are visible to other local
+applications, and clearing is best effort: clipboard managers may retain
+history.
 
 #### Option 4 — Change master password
 
@@ -562,7 +569,7 @@ Ed25519 test vector are used, and randomized values are not printed.
 
 ## 9. Automated tests
 
-`mvn clean test` runs **63 JUnit 5 tests**:
+`mvn clean test` runs **65 JUnit 5 tests**:
 
 | Package | Focus |
 |---|---|
@@ -587,6 +594,7 @@ Notable negative tests:
 ```
 src/main/java/
   cli/          Main (interactive CLI), PasswordManagerApp (provider bootstrap)
+  clipboard/    Clipboard abstraction and Wayland wl-copy implementation
   crypto/       Argon2KDF, VaultCipher, KeyEncapsulator, DigitalSigner, SchnorrZKP
   model/        Credential, Usuario, UsuarioMaestro, Gestor
   storage/      VaultFile (DTO), PersistenciaBoveda (save/load/verify/rewrap)
@@ -631,6 +639,6 @@ If you redistribute this project or a binary that bundles these dependencies:
 | 5 | End-to-end and abuse-scenario tests | ✅ |
 | 6 | Standalone evidence programs and technical documentation | ✅ |
 
-**63 tests pass** (`mvn clean test`). The three evidence programs run cleanly
+**65 tests pass** (`mvn clean test`). The three evidence programs run cleanly
 through Maven and produce reproducible output. The project is intended for
 academic demonstration, not production deployment.

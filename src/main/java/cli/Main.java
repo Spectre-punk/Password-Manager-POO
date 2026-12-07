@@ -1,11 +1,17 @@
 package cli;
 
+import clipboard.Clipboard;
+import clipboard.WaylandClipboard;
 import java.io.Console;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.Scanner;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 import model.Credential;
 import model.Gestor;
 import storage.PersistenciaBoveda;
@@ -26,6 +32,9 @@ public final class Main {
 
     private static Scanner fallbackScanner;
     private static boolean consoleEnabled = true;
+    private static Supplier<Clipboard> clipboardFactory = WaylandClipboard::new;
+    private static volatile Clipboard activeClipboard;
+    private static final AtomicBoolean SHUTDOWN_HOOK_REGISTERED = new AtomicBoolean();
 
     private Main() {
         throw new AssertionError("No instances.");
@@ -52,6 +61,9 @@ public final class Main {
                 : Path.of(PersistenciaBoveda.DEFAULT_FILE_NAME);
         fallbackScanner = new Scanner(System.in);
         Gestor gestor = Gestor.getInstancia();
+        Clipboard clipboard = clipboardFactory.get();
+        activeClipboard = clipboard;
+        registerShutdownHook();
 
         try {
             gestor.lock();
@@ -60,7 +72,7 @@ public final class Main {
             } else {
                 register(vaultPath);
             }
-            menu();
+            menu(clipboard);
             return 0;
         } catch (SecurityException e) {
             System.err.println("Security error: " + e.getMessage());
@@ -69,14 +81,40 @@ public final class Main {
             System.err.println("Error: " + e.getMessage());
             return 1;
         } finally {
-            gestor.lock();
-            fallbackScanner = null;
+            activeClipboard = null;
+            try {
+                clipboard.close();
+            } finally {
+                gestor.lock();
+                fallbackScanner = null;
+            }
         }
     }
 
     /** Test hook: force the Scanner fallback even if a console is attached. */
     static void setConsoleEnabled(boolean enabled) {
         consoleEnabled = enabled;
+    }
+
+    /** Test hook: replace the Wayland clipboard implementation. */
+    static void setClipboardFactory(Supplier<Clipboard> factory) {
+        clipboardFactory = Objects.requireNonNull(factory, "factory");
+    }
+
+    private static void registerShutdownHook() {
+        if (SHUTDOWN_HOOK_REGISTERED.compareAndSet(false, true)) {
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                try {
+                    Clipboard clipboard = activeClipboard;
+                    if (clipboard != null) {
+                        clipboard.close();
+                    }
+                    Gestor.getInstancia().lock();
+                } catch (RuntimeException ignored) {
+                    // Best effort during shutdown; never print secret material.
+                }
+            }, "password-manager-shutdown"));
+        }
     }
 
     private static void register(Path vaultPath) throws Exception {
@@ -129,7 +167,7 @@ public final class Main {
         throw new SecurityException("Too many failed login attempts");
     }
 
-    private static void menu() throws Exception {
+    private static void menu(Clipboard clipboard) throws Exception {
         while (true) {
             printMenu();
             String choice = readLine("Option: ");
@@ -140,9 +178,9 @@ public final class Main {
             }
 
             switch (choice.trim()) {
-                case "1" -> addCredential();
+                case "1" -> addCredential(clipboard);
                 case "2" -> listCredentials();
-                case "3" -> viewCredential();
+                case "3" -> viewCredential(clipboard);
                 case "4" -> changeMasterPassword();
                 case "5" -> {
                     Gestor.getInstancia().guardar();
@@ -169,7 +207,7 @@ public final class Main {
         System.out.println("0. Exit without saving");
     }
 
-    private static void addCredential() throws Exception {
+    private static void addCredential(Clipboard clipboard) throws Exception {
         String servicio = readLine("Service: ");
         String usuario = readLine("Username/email: ");
         String notas = readLine("Notes: ");
@@ -188,9 +226,6 @@ public final class Main {
         char[] password;
         if (generated) {
             password = GeneradorDeContraseñas.generarContraseña();
-            System.out.print("Generated password: ");
-            System.out.print(password);
-            System.out.println();
         } else {
             password = readPassword("Password: ");
         }
@@ -201,12 +236,31 @@ public final class Main {
                 return;
             }
             Gestor gestor = Gestor.getInstancia();
-            gestor.agregarCredencial(new Credential(
-                    servicio.trim(), usuario.trim(), password, notas.trim()));
+            Credential credential = new Credential(
+                    servicio.trim(), usuario.trim(), password, notas.trim());
+            gestor.agregarCredencial(credential);
             gestor.guardar();
             System.out.println("Credential added and saved.");
+            if (generated) {
+                copyToClipboard(clipboard, credential.getContrasena());
+            }
         } finally {
             SecretWiper.wipe(password);
+        }
+    }
+
+    private static void copyToClipboard(Clipboard clipboard, char[] secret) {
+        if (secret == null) {
+            System.out.println("Password is cleared; nothing to copy.");
+            return;
+        }
+        try {
+            clipboard.copy(secret);
+            System.out.println("Password copied to clipboard (clears in 20s).");
+        } catch (IOException e) {
+            System.err.println("Clipboard error: " + e.getMessage());
+        } finally {
+            SecretWiper.wipe(secret);
         }
     }
 
@@ -226,7 +280,7 @@ public final class Main {
         }
     }
 
-    private static void viewCredential() {
+    private static void viewCredential(Clipboard clipboard) {
         List<Credential> credentials = Gestor.getInstancia().getCredenciales();
         if (credentials.isEmpty()) {
             System.out.println("No credentials stored.");
@@ -248,18 +302,7 @@ public final class Main {
         System.out.println("Username: " + credential.getNombreUsuario());
         System.out.println("Notes: " + credential.getNotas());
 
-        char[] password = credential.getContrasena();
-        try {
-            if (password == null) {
-                System.out.println("Password: <cleared>");
-            } else {
-                System.out.print("Password: ");
-                System.out.print(password);
-                System.out.println();
-            }
-        } finally {
-            SecretWiper.wipe(password);
-        }
+        copyToClipboard(clipboard, credential.getContrasena());
     }
 
     private static void changeMasterPassword() throws Exception {
