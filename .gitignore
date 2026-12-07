@@ -15,3 +15,13 @@ target/
 
 # OS
 .DS_Store
+
+# LaTeX build artifacts (sources and the compiled reporte.pdf are tracked)
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz

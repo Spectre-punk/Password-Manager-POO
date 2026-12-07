@@ -1,603 +1,488 @@
-\documentclass[11pt,a4paper]{article}
-\usepackage[spanish]{babel}
-\usepackage[utf8]{inputenc}
-\usepackage[T1]{fontenc}
-\usepackage{lmodern}
-\usepackage[margin=2.5cm]{geometry}
-\usepackage{amsmath,amssymb,amsthm}
-\usepackage{booktabs}
-\usepackage{longtable}
+\documentclass[10pt,journal]{IEEEtran}
+\usepackage{amsmath,amssymb}
 \usepackage{array}
-\usepackage{hyperref}
-\usepackage{xcolor}
-\usepackage{listings}
+\usepackage{textcomp}
+\usepackage{url}
+\usepackage{graphicx}
+\usepackage{microtype}
 
-\lstset{
-  basicstyle=\ttfamily\small,
-  breaklines=true,
-  frame=single,
-  columns=fullflexible,
-  keepspaces=true,
-  showstringspaces=false,
-}
-
-\title{Password Manager (POO)\\[0.3em]\large Bóveda CLI Segura de Usuario Único\\Fundamento Criptográfico y Matemático}
-\author{[Tu Nombre / Equipo] --- Ingeniería en Criptografía Aplicada}
-\date{\today}
-
-\newcommand{\Zq}{\mathbb{Z}_q}
-\newcommand{\Fp}{\mathbb{F}_p}
+\hyphenation{pass-word man-ag-er Argon Schnorr Way-land clip-board}
 
 \begin{document}
+
+\title{A Local Single-User Password Manager with Hybrid Encryption, Digital Signatures, and Zero-Knowledge Authentication}
+
+\author{Christian~Fernando~Aguilera~Santos%
+\thanks{Manuscript prepared for the Applied Cryptography Engineering program.}}
+\markboth{Password Manager Project Report}{Password Manager Project Team: A Local Single-User Password Manager}
 \maketitle
-\tableofcontents
-\bigskip
 
-\noindent
-Gestor de contraseñas local, \emph{offline}, de usuario único escrito en
-\textbf{Java 21} (Maven; Bouncy Castle + Gson). Todas las credenciales se guardan
-en un único archivo JSON autenticado y cifrado (\texttt{boveda.json}); no hay
-servidor, nube ni telemetría. La confidencialidad e integridad dependen solo de la
-contraseña maestra y de criptografía estándar. El proyecto es un ejercicio
-académico de POO y criptografía aplicada y demuestra tres indicadores de seguridad
-de extremo a extremo, con salida reproducible (ver §\ref{sec:micro}).
+\begin{abstract}
+This paper presents the design, implementation, and evaluation of a local, offline, single-user password manager written in Java~21.
+The system stores all credentials in one authenticated and encrypted JSON vault and exposes an interactive command-line interface.
+Confidentiality is provided by AES-256-GCM under a random data-encryption key, while the data-encryption key is encapsulated with RSA-3072 OAEP-SHA256.
+The master password is processed with Argon2id, and its knowledge is demonstrated through an interactive Schnorr zero-knowledge proof rather than through a stored password hash.
+An Ed25519 signature protects the canonical vault payload, and signature verification is performed before any decryption.
+The implementation separates cryptographic primitives, domain objects, persistence, and the CLI into dedicated packages.
+Generated and viewed passwords are no longer printed to the terminal: they are transferred to the Wayland clipboard through \texttt{wl-copy}, cleared after 20 seconds or on exit, and held in wipeable character buffers.
+The current test suite contains 65 JUnit~5 tests and passes with zero failures and zero errors.
+The paper also discusses the security properties, limitations, and operational assumptions of the design.
+The report maps the prototype to the three individual micro-evidences (IND1--IND3) and to the capstone requirements, and it records the applicable licensing and legal considerations.
+\end{abstract}
 
-\begin{center}
-\begin{tabular}{@{}ll@{}}
-\toprule
-Indicador & Primitiva \\
-\midrule
-IND1 --- Encapsulación de claves & RSA-3072 OAEP-SHA256 envolviendo un DEK aleatorio AES-256 \\
-IND2 --- Firmas digitales        & Ed25519 sobre el \emph{payload} canónico de la bóveda \\
-IND3 --- Prueba de conocimiento cero & Schnorr interactivo sobre RFC 3526 Grupo 14 \\
-\bottomrule
+\begin{IEEEkeywords}
+Password manager, applied cryptography, authentication, key management, Argon2id, AES-GCM, RSA-OAEP, Ed25519, Schnorr proof, zero-knowledge, memory hygiene, Wayland.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\IEEEPARstart{M}{odern} users accumulate many credentials, yet storing them in plain text or reusing a single password creates a large and correlated exposure.
+A local password manager addresses this problem by keeping a vault on the user's machine and by protecting the vault with a master secret that never leaves the device.
+The project described here is a deliberately small but complete implementation of that idea: it is written in Java~21 with Maven, Bouncy Castle, and Gson, and it has no server, cloud account, or telemetry.
+All persistent state is contained in \texttt{boveda.json}, a single JSON file whose confidentiality and integrity depend on standard cryptographic primitives.
+
+The project has four goals.
+First, it must protect credential confidentiality and integrity against an attacker who can read, copy, or modify the vault file.
+Second, it must authenticate the user without storing a password hash that would enable an offline guessing oracle.
+Third, it must separate the password-derived key from the key that encrypts the credential database so that master-password rotation does not require re-encrypting the database.
+Fourth, it must document its trust assumptions and reduce accidental secret exposure in the terminal, in process arguments, and in memory where the Java runtime permits.
+
+The main contributions are:
+\begin{itemize}
+\item a hybrid key hierarchy that combines Argon2id, AES-256-GCM, RSA-3072 OAEP-SHA256, and Ed25519;
+\item a Schnorr proof of knowledge used as the master-password authentication mechanism;
+\item a layered object-oriented design with explicit domain, persistence, cryptography, and CLI boundaries;
+\item a Wayland clipboard workflow that avoids printing passwords to standard output and clears the clipboard automatically;
+\item a reproducible test suite covering cryptographic round trips, negative cases, the complete vault lifecycle, and the CLI.
+\end{itemize}
+
+Section~\ref{sec:rubric} maps the work to the assessment rubric and capstone requirements.
+Section~\ref{sec:threat} defines the threat model.
+Section~\ref{sec:architecture} describes the object-oriented architecture.
+Section~\ref{sec:crypto} explains the cryptographic construction.
+Section~\ref{sec:operations} documents the operational flows and memory-hygiene measures.
+Section~\ref{sec:evaluation} reports the evaluation and limitations, and Section~\ref{sec:conclusion} concludes.
+
+\section{Rubric and Final-Project Mapping}\label{sec:rubric}
+
+\subsection{Assessment structure and independence}
+The assessment combines three mandatory individual micro-evidences, mapped to graduate attributes IND1, IND2, and IND3, with one capstone final project.
+Each micro-evidence is an individual deliverable with its own evidence and is assessed independently.
+The capstone may reuse or deepen mechanisms from the micro-evidences, but it never replaces any of them.
+Blockchain is not required by the specification, and this project does not use a distributed ledger.
+Table~\ref{tab:assessment} summarizes the four components and their cryptographic focus.
+
+\begin{table}[!t]
+\caption{Assessment components and cryptographic focus.}
+\label{tab:assessment}
+\centering
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.7in}>{\raggedright\arraybackslash}p{1.5in}>{\raggedright\arraybackslash}p{0.8in}@{}}
+\hline
+Component & Type & Focus \\
+\hline
+IND1 & Individual micro-evidence & Key encapsulation \\
+IND2 & Individual micro-evidence & Digital signatures \\
+IND3 & Individual micro-evidence & Zero-knowledge proof \\
+Capstone & Final project & Integrated prototype \\
+\hline
 \end{tabular}
-\end{center}
+\end{table}
 
-\section{Definición del problema y activos}
+\subsection{Micro-evidence alignment}
+Table~\ref{tab:microevidence} restates each micro-evidence requirement and points to the corresponding project mechanism and executable evidence.
+The standalone programs under \texttt{evidencias} print inputs, outputs, and PASS/FAIL lines, and all three currently report PASS.
+The capstone integrates the same mechanisms, but the micro-evidence deliverables remain separate artifacts.
 
-\subsection{Problema}
-El usuario posee muchas credenciales (servicio, usuario/email, notas, contraseña)
-y necesita almacenarlas localmente con \textbf{confidencialidad} (nadie sin la
-contraseña maestra puede leerlas), \textbf{integridad/autenticidad} (cualquier
-modificación del archivo se detecta), \textbf{autenticación del usuario}
-(demostrar conocimiento de la contraseña maestra sin almacenarla ni un hash
-suyo), \textbf{gestión de claves} (generación, cifrado de claves privadas,
-rotación de la contraseña maestra) y \textbf{higiene de memoria} en la medida que
-permite la JVM. Todo desde una CLI, sin componentes en red.
+\begin{table*}[!t]
+\caption{Mapping of the three individual micro-evidences to project mechanisms and evidence.}
+\label{tab:microevidence}
+\centering
+\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.75in}>{\raggedright\arraybackslash}p{1.65in}>{\raggedright\arraybackslash}p{2.5in}>{\raggedright\arraybackslash}p{1.5in}@{}}
+\hline
+Indicator & Required deliverable & Project realization & Evidence \\
+\hline
+IND1 & Session key, symmetric bulk encryption, public-key encapsulation, proof of decryption, data-vs-session-key distinction & Random AES-256 DEK encrypts credentials; DEK encapsulated with RSA-3072 OAEP-SHA256; KEK protects the RSA private key; decapsulation recovers the DEK and AES-GCM recovers the message & \texttt{EvidenciaKEM}, \texttt{KeyEncapsulator}, \texttt{VaultCipher}, KEM and cipher tests \\
+IND2 & Key-pair use, detached signature, verification, tamper test, public key or certificate, interpretation & Ed25519 key pair signs the canonical payload; verification precedes decryption; one-byte message or signature changes are rejected & \texttt{EvidenciaFirma}, \texttt{DigitalSigner}, \texttt{PersistenciaBoveda}, signature tests \\
+IND3 & Schnorr-like proof, accepted and rejected transcripts, prover, verifier, commitment, challenge, response, unshared-secret explanation & Prover knows $x$; verifier holds $Y=g^{x}$; commitment $R=g^{r}$, challenge $c$, response $s=r+cx$; accept iff $g^{s}=RY^{c}$ & \texttt{EvidenciaZKP}, \texttt{SchnorrZKP}, completeness and impersonation tests \\
+\hline
+\end{tabular}
+\end{table*}
 
-\subsection{Activos a proteger}
-\begin{longtable}{@{}p{4.6cm}p{3.4cm}p{6.2cm}@{}}
-\toprule
-Activo & Dónde vive & Protección \\
-\midrule
-Contraseña maestra $P$ & Solo memoria del usuario / terminal & Nunca se almacena; deriva KEK y secreto ZKP; entrada segura \\
-Contraseñas de credenciales & \texttt{credentialsCiphertext} & AES-256-GCM bajo DEK aleatorio \\
-Metadatos de credenciales & Mismo \emph{blob} cifrado & AES-256-GCM \\
-Clave privada KEM (RSA) & \texttt{kemPrivateKeyCiphertext} & AES-256-GCM bajo KEK; PKCS\#8 \\
-Clave privada de firma (Ed25519) & \texttt{signingPrivateKeyCiphertext} & AES-256-GCM bajo KEK; PKCS\#8 \\
-Clave de datos DEK & \texttt{encapsulatedDek} & RSA-OAEP-SHA256 bajo clave pública KEM \\
-KEK & Nunca se persiste & Argon2id$(P,S)$ bytes $[0..31]$; destruida tras uso \\
-Integridad de la bóveda & \texttt{signature} & Ed25519 sobre JSON canónico del \emph{payload} \\
-Verificador ZKP $Y$ & \texttt{usuario.verifier} & Público; no revela nada sobre $P$ \\
-\bottomrule
-\end{longtable}
+The IND1 evidence distinguishes the data-encryption key from the key-encryption key and shows that bulk data is encrypted symmetrically because public-key encryption is slow and size-limited.
+The vault file is the encrypted artifact, and the \texttt{encapsulatedDek} field is the encapsulated-key artifact that the evidence program decapsulates.
+The IND2 micro-evidence is specified as a GPG/Kleopatra workflow; the repository provides an equivalent Ed25519 detached-signature evidence program, and the capstone applies the same sign, verify, and tamper-test concepts.
+The signed payload, the detached signature, and the Ed25519 public key are the corresponding artifacts, and the evidence program prints the verification result.
+The IND3 evidence records the commitment, challenge, and response of one accepted proof and rejects an impersonation attempt and a tampered response.
 
-\section{Modelo de amenazas y supuestos explícitos}
+\subsection{Capstone requirements alignment}
+Table~\ref{tab:capstone} maps each required capstone element to the section or artifact that documents it.
+The capstone is a realistic credential-protection problem in which cryptography is central rather than decorative.
+The prototype is reproducible from the Maven build, and the functional and abuse tests provide operational evidence.
 
-\subsection{Adversarios considerados}
-\begin{longtable}{@{}p{3.4cm}p{4.2cm}p{6.6cm}@{}}
-\toprule
-Adversario & Capacidad & Mitigación \\
-\midrule
-Atacante offline de disco & Leer, copiar, modificar, reemplazar o borrar \texttt{boveda.json} & Argon2id encarece adivinar; Ed25519 rechaza modificaciones; AES-GCM rechaza manipulación; RSA-OAEP protege el DEK; verificación \emph{antes} de descifrar \\
-Adivinador de contraseñas & Tiene el archivo; prueba candidatos offline & Argon2id (64 MiB, 3 iteraciones); $Y$ no es un oráculo de hash rápido; ZKP no permite comprobar candidatos sin interactuar y producir prueba válida \\
-Manipulador de archivo & Voltea bytes de firma, \emph{ciphertext} o metadatos & Firma verificada primero; \texttt{SecurityException}; \texttt{AEADBadTagException} \\
-Impostor & Ejecuta Schnorr sin la contraseña maestra & Una prueba con $x' \neq x$ no verifica \\
-Atacante de clave incorrecta & Desempaqueta el DEK con RSA ajeno & Falla OAEP / \texttt{GeneralSecurityException} \\
-\bottomrule
-\end{longtable}
+\begin{table*}[!t]
+\caption{Capstone requirements and where they are addressed.}
+\label{tab:capstone}
+\centering
+\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{1.75in}>{\raggedright\arraybackslash}p{1.15in}>{\raggedright\arraybackslash}p{3.6in}@{}}
+\hline
+Required element & Where addressed & How it is satisfied \\
+\hline
+Problem definition and target assets & Section~\ref{sec:threat} & Credential vault, master password, DEK, private keys, and vault integrity are identified and protected \\
+Threat model and assumptions & Section~\ref{sec:threat} & Offline disk attacker, password guesser, file manipulator, and impostor are analyzed with explicit trust assumptions \\
+Mechanism justification and discarded alternatives & Section~\ref{sec:alternatives} & AES-GCM, Argon2id, RSA-OAEP, Ed25519, and Schnorr are justified against alternatives \\
+Reproducible functional prototype & Sections~\ref{sec:architecture}--\ref{sec:operations} & Maven build, CLI flows, atomic vault writes, and package boundaries \\
+Functional and abuse tests & Section~\ref{sec:evaluation} & 65 JUnit~5 tests, including tamper, wrong-key, impersonation, and clipboard-failure cases \\
+Documentation, execution, and limitations & This paper and README & Architecture, commands, parameters, and limitations are documented \\
+Legal and licensing considerations & Section~\ref{sec:legal} & Dependency licenses, notices, data protection, and export rules are recorded \\
+KEM, signature, and ZKP ties with evidence & Section~\ref{sec:rubric} & IND1--IND3 mapping table plus standalone evidence programs that report PASS \\
+\hline
+\end{tabular}
+\end{table*}
 
-\subsection{Fuera de alcance / supuestos}
-RAM durante una sesión activa es confiable (\emph{scraping}, depuradores, volcados
-de memoria, \emph{swap}, hibernación fuera de alcance; \texttt{Gestor.lock()} borra
-en \emph{best-effort}). Se confía en SO, JVM, \texttt{SecureRandom}, Bouncy Castle
-y Gson. Se confía en el terminal (\texttt{readPassword()} evita eco; \emph{keyloggers}
-y \emph{shoulder surfing} no se previenen). La contraseña maestra tiene entropía
-razonable; Argon2id no rescata una contraseña trivial. La máquina no está
-comprometida mientras la bóveda está abierta. Este documento no afirma
-producción: es demostración académica.
+\subsection{Legal and licensing considerations}\label{sec:legal}
+The implementation uses Bouncy Castle under its MIT-style permissive license, Gson under Apache License 2.0, JUnit~5 under the Eclipse Public License 2.0, and Maven plugins under Apache License 2.0.
+Redistribution must retain the Bouncy Castle notice and the Gson license and notice files.
+The repository does not yet declare a license for the project itself; an MIT license would be compatible with the dependencies if the code is published.
+The vault stores personal credentials, so deployments must protect \texttt{boveda.json} and comply with applicable data-protection rules.
+The project uses publicly documented cryptography, but cryptographic export and import rules vary by jurisdiction and must be checked before distributing binaries.
 
-\section{Arquitectura y jerarquía de llaves}
+\section{Threat Model and Security Requirements}\label{sec:threat}
 
-\subsection{Paquetes}
-\begin{longtable}{@{}p{5.4cm}p{8.8cm}@{}}
-\toprule
-Paquete / clase & Responsabilidad \\
-\midrule
-\texttt{cli.Main} & Menú interactivo, entrada segura, registro/login, rotación \\
-\texttt{cli.PasswordManagerApp} & Registra el proveedor Bouncy Castle \\
-\texttt{crypto.Argon2KDF} & Argon2id RFC 9106 ($m{=}64$ MiB, $t{=}3$, $p{=}1$, salt 128 bits) \\
-\texttt{crypto.VaultCipher} & AES-256-GCM con \emph{nonces} aleatorios frescos \\
-\texttt{crypto.KeyEncapsulator} & RSA-3072 OAEP-SHA256 KEM (IND1) \\
-\texttt{crypto.DigitalSigner} & Ed25519 generar/firmar/verificar (IND2) \\
-\texttt{crypto.SchnorrZKP} & Registro y prueba interactiva Schnorr (IND3) \\
-\texttt{model.Credential} & POJO; contraseña \texttt{char[]} \\
-\texttt{model.UsuarioMaestro} & salt, verificador, claves públicas, privadas cifradas con KEK, rotación \\
-\texttt{model.Gestor} & \emph{Singleton}: desbloquear, guardar, \texttt{lock()}, rotación \\
-\texttt{storage.VaultFile} & DTO Gson del archivo \\
-\texttt{storage.PersistenciaBoveda} & Guardar/cargar, verificar firma, descifrar, \emph{re-wrap} \\
-\texttt{util.SecretWiper} & Puesta a cero \emph{best-effort} \\
-\texttt{util.GeneradorDeContrase\~nas} & Generador \texttt{SecureRandom} \\
-\texttt{evidencias.*} & Programas IND1/IND2/IND3 independientes \\
-\bottomrule
-\end{longtable}
+\subsection{Assets}
+The most important asset is the master password $P$.
+It is never persisted and is used only to derive a key-encryption key and a Schnorr secret.
+Credential passwords and metadata are stored inside the encrypted credentials blob.
+The RSA and Ed25519 private keys are stored as PKCS~\#8 ciphertexts under the key-encryption key, and the data-encryption key is stored only as an RSA-OAEP encapsulation.
+Table~\ref{tab:assets} summarizes where each asset lives and how it is protected.
 
-\subsection{Jerarquía de claves}
-Formalmente, con $P$ contraseña maestra y $S$ salt de 128 bits:
+\begin{table*}[!t]
+\caption{Protected assets and their storage or protection mechanism.}
+\label{tab:assets}
+\centering
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{1.0in}>{\raggedright\arraybackslash}p{2.25in}>{\raggedright\arraybackslash}p{3.3in}@{}}
+\hline
+Asset & Location & Protection \\
+\hline
+Master password $P$ & User terminal and memory only & Never stored; derives KEK and Schnorr secret \\
+Credential passwords & \texttt{credentialsCiphertext} & AES-256-GCM under a random DEK \\
+Credential metadata & Same encrypted blob & AES-256-GCM \\
+RSA private key & \texttt{kemPrivateKeyCiphertext} & AES-256-GCM under the KEK; PKCS~\#8 \\
+Ed25519 private key & \texttt{signingPrivateKeyCiphertext} & AES-256-GCM under the KEK; PKCS~\#8 \\
+Data-encryption key & \texttt{encapsulatedDek} & RSA-3072 OAEP-SHA256 \\
+KEK & Never persisted & Argon2id output bytes $[0..31]$; destroyed after use \\
+Vault integrity & \texttt{signature} & Ed25519 over canonical payload JSON \\
+Schnorr verifier $Y$ & \texttt{usuario.verifier} & Public value; reveals no password information \\
+\hline
+\end{tabular}
+\end{table*}
+
+\subsection{Adversaries and assumptions}
+The design considers four adversarial capabilities.
+An offline disk attacker can read, copy, replace, or delete the vault file.
+A password guesser can mount an offline dictionary attack against a stolen vault.
+A file manipulator can flip bytes in the signature, ciphertext, or metadata.
+An impostor can execute the authentication protocol without knowing the master password.
+The mitigation strategy is layered: Argon2id raises the cost of guessing, Ed25519 detects modifications before decryption, AES-GCM rejects manipulated ciphertext, RSA-OAEP protects the data-encryption key, and the Schnorr proof rejects an incorrect master password.
+
+The following assumptions are explicit and outside the scope of the implementation.
+The operating system, the JVM, \texttt{SecureRandom}, Bouncy Castle, and Gson are trusted.
+The endpoint is not compromised while the vault is unlocked.
+Debuggers, memory scrapers, swap, hibernation files, and core dumps are not considered.
+The master password has reasonable entropy, and Argon2id cannot rescue a trivial password.
+The terminal is trusted not to log input or output, and shoulder surfing and keyloggers are not prevented.
+The system is an academic demonstration rather than a production-hardened product.
+
+\section{Object-Oriented Architecture}\label{sec:architecture}
+
+\subsection{Layers and responsibilities}
+The code is organized into the packages \texttt{cli}, \texttt{clipboard}, \texttt{crypto}, \texttt{model}, \texttt{storage}, \texttt{util}, and \texttt{evidencias}.
+The CLI layer owns user interaction and exit behavior, while the model layer owns session state and domain rules.
+The storage layer serializes and verifies the vault, and the crypto layer exposes stateless primitives.
+This separation keeps cryptographic operations testable without a terminal and keeps the CLI free of direct key manipulation.
+Table~\ref{tab:packages} lists the main classes and their responsibilities.
+
+\begin{table*}[!t]
+\caption{Main classes and package responsibilities.}
+\label{tab:packages}
+\centering
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.05in}>{\raggedright\arraybackslash}p{4.55in}@{}}
+\hline
+Class or package & Responsibility \\
+\hline
+\texttt{cli.Main} & Interactive menu, secure input, registration, login, rotation, clipboard workflow \\
+\texttt{cli.PasswordManagerApp} & Registers the Bouncy Castle security provider \\
+\texttt{clipboard.Clipboard} & Clipboard abstraction that takes ownership of and wipes secret buffers \\
+\texttt{clipboard.WaylandClipboard} & Pre-flight checks, \texttt{wl-copy} execution, timed clearing, shutdown cleanup \\
+\texttt{crypto.Argon2KDF} & Argon2id key derivation with explicit parameters and salt generation \\
+\texttt{crypto.VaultCipher} & AES-256-GCM encryption and decryption with fresh 96-bit nonces \\
+\texttt{crypto.KeyEncapsulator} & RSA-3072 OAEP-SHA256 encapsulation and decapsulation \\
+\texttt{crypto.DigitalSigner} & Ed25519 key generation, signing, and verification \\
+\texttt{crypto.SchnorrZKP} & Verifier registration and interactive Schnorr proof sessions \\
+\texttt{model.Usuario} & Abstract user base class \\
+\texttt{model.UsuarioMaestro} & Salt, verifier, public keys, encrypted private keys, rotation \\
+\texttt{model.Credential} & Credential record with defensive \texttt{char[]} copies \\
+\texttt{model.Gestor} & Singleton session manager: unlock, save, rotate, lock \\
+\texttt{storage.VaultFile} & Gson data-transfer objects for the JSON vault \\
+\texttt{storage.PersistenciaBoveda} & Load, verify, decrypt, save, re-wrap, and atomic write \\
+\texttt{util.SecretWiper} & Best-effort zeroization of \texttt{char[]}, \texttt{byte[]}, and destroyable keys \\
+\texttt{util.GeneradorDeContrase\~nas} & \texttt{SecureRandom}-based password generator \\
+\texttt{evidencias.*} & Standalone IND1/IND2/IND3 demonstration programs with PASS/FAIL output \\
+\hline
+\end{tabular}
+\end{table*}
+
+\subsection{Domain and persistence design}
+\texttt{Usuario} is an abstract class, and \texttt{UsuarioMaestro} is its concrete specialization for the single-user vault.
+This inheritance expresses the common user identity while allowing the master-user class to own cryptographic material and rotation behavior.
+\texttt{Credential} is a POJO with a private \texttt{char[]} password field; its getter returns a defensive copy and its setter clones the input, so callers cannot retain an alias to the internal buffer.
+\texttt{Gestor} is a synchronized singleton that holds the decrypted credentials, the data-encryption key, the private keys, and the current vault path only while the vault is unlocked.
+Calling \texttt{lock()} wipes the data-encryption key, clears every credential password, drops private-key references, and clears the credential list.
+
+\texttt{PersistenciaBoveda} is deliberately stateless.
+It verifies the Ed25519 signature over the canonical payload before any decryption, decapsulates the data-encryption key, decrypts the credentials blob, and writes updates through a temporary file followed by an atomic move where the file system supports it.
+The CLI never manipulates raw JSON or ciphertext; it asks \texttt{Gestor} to perform domain operations and asks the clipboard abstraction to handle password delivery.
+This boundary also provides a test seam: the clipboard implementation can be replaced by a fake in tests without invoking Wayland or \texttt{wl-copy}.
+
+\begin{figure}[!t]
+\centering
+\fbox{%
+\begin{minipage}{0.92\columnwidth}
+\centering
+\small
+\begin{tabular}{c}
+\texttt{cli.Main} and \texttt{PasswordManagerApp} \\
+$\downarrow$ \\
+\texttt{model.Gestor} $\leftrightarrow$ \texttt{model.UsuarioMaestro} \\
+$\downarrow$ \\
+\texttt{storage.PersistenciaBoveda} $\leftrightarrow$ \texttt{boveda.json} \\
+$\downarrow$ \\
+\texttt{crypto.*}, \texttt{clipboard.*}, and \texttt{util.SecretWiper} \\
+\end{tabular}
+\end{minipage}}
+\caption{Layered architecture and dependency direction.}
+\label{fig:architecture}
+\end{figure}
+
+\section{Cryptographic Design}\label{sec:crypto}
+
+\subsection{Key hierarchy}
+Let $P$ be the master password and $S$ a fresh 128-bit salt.
+The implementation derives 64 bytes with Argon2id and splits the result into two domain-separated values:
 \begin{align}
-  (K_{\text{KEK}}, \text{Seed}) &= \text{Argon2id}(P, S, m{=}2^{16}\,\text{KiB}, t{=}3, p{=}1, \ell{=}64),\\
-  K_{\text{KEK}} &= \text{Argon2id}(P,S)_{[0..31]}, \qquad \text{Seed} = \text{Argon2id}(P,S)_{[32..63]},\\
-  x &= \text{Seed} \bmod q,\quad x{=}1 \text{ si } x{=}0,\qquad x \in [1, q-1],\\
-  Y &= g^{x} \bmod p \quad (\text{verificador público}),\\
-  K_{\text{KEK}} &\xrightarrow{\text{AES-256-GCM}} \text{RSA privada},\ \text{Ed25519 privada (PKCS\#8)},\\
-  \text{DEK} &\xleftarrow{\$} \{0,1\}^{256},\qquad \texttt{encapsulatedDek} = \text{RSA-OAEP}_{pk}(\text{DEK}),\\
-  \text{credenciales} &\xrightarrow{\text{AES-256-GCM}_{\text{DEK}}} \texttt{credentialsCiphertext}.
+(K_{\mathrm{KEK}}, \mathrm{Seed}) &= \mathrm{Argon2id}(P,S), \\
+K_{\mathrm{KEK}} &= \mathrm{Argon2id}(P,S)_{[0..31]}, \\
+x &= \mathrm{Seed} \bmod q, \qquad x=1 \text{ if } x=0, \\
+Y &= g^{x} \bmod p .
 \end{align}
-\begin{itemize}
-  \item Contraseña maestra $\to$ Argon2id $\to$ \textbf{KEK} + \textbf{Schnorr seed}.
-  \item KEK $\to$ AES-256-GCM $\to$ claves privadas RSA y Ed25519.
-  \item \textbf{DEK} aleatoria $\to$ AES-256-GCM $\to$ \emph{blob} de credenciales.
-  \item DEK $\to$ RSA-OAEP-SHA256 $\to$ \texttt{encapsulatedDek}.
-  \item Schnorr seed $\to x \to Y = g^x \bmod p$.
-\end{itemize}
-El DEK es \textbf{independiente} de la contraseña maestra; por eso la rotación es
-barata (§\ref{sec:rot}).
+The key-encryption key protects the RSA and Ed25519 private keys, while the seed produces the Schnorr secret $x$ and the public verifier $Y$.
+A separate random data-encryption key $\mathrm{DEK}$ protects the credential database:
+\begin{align}
+\mathrm{DEK} &\xleftarrow{\$} \{0,1\}^{256}, \\
+\mathrm{encapsulatedDek} &= \mathrm{RSA\text{-}OAEP}_{pk}(\mathrm{DEK}), \\
+\mathrm{credentialsCiphertext} &= \mathrm{AES\text{-}GCM}_{\mathrm{DEK}}(\mathrm{credentials}).
+\end{align}
+Because the data-encryption key is independent of the master password, changing the master password requires only re-encrypting the small private-key material and re-wrapping the same data-encryption key.
 
-\subsection{Ciclo de sesión}
-\begin{lstlisting}
-lock --registro/login--> unlocked --menu--> save --> locked
-                          |
-                          +-- exit / error --> borrar DEK, claves, credenciales
-\end{lstlisting}
-En \texttt{locked} no se retiene DEK, clave privada ni credencial descifrada.
-\texttt{Gestor.lock()} pone a cero el buffer DEK, limpia contraseñas y suelta
-referencias a claves privadas.
+\subsection{Mechanism selection and discarded alternatives}\label{sec:alternatives}
+AES-256-GCM was selected over AES-CBC with a separate HMAC because authenticated encryption provides confidentiality and integrity in one pass and avoids padding-oracle and composition errors.
+Argon2id was selected over PBKDF2, bcrypt, and scrypt because it is memory-hard, standardized in RFC~9106, and combines data-independent and data-dependent addressing.
+RSA-3072 OAEP-SHA256 was selected over PKCS~\#1 v1.5 and raw RSA because OAEP is randomized and avoids the padding-oracle weaknesses of v1.5 and the determinism of raw RSA.
+Ed25519 was selected over ECDSA and RSA-PSS because it is deterministic, compact, and avoids the nonce-reuse failure mode of naive ECDSA.
+Schnorr identification was selected over a hash-commitment or generic Sigma protocol because it has a compact three-move transcript and a simple, explicit challenge-response structure for the IND3 demonstration.
+A separate key-encryption key and data-encryption key were selected over a single password-derived key because rotation then re-encrypts only small key material and leaves the credential blob unchanged.
 
-\section{Fundamento criptográfico y matemático}\label{sec:crypto}
+\subsection{Argon2id password derivation}
+Argon2id is a memory-hard password-hashing function standardized in RFC~9106~\cite{rfc9106} and introduced in~\cite{argon2}.
+The implementation uses the Argon2id variant, version 1.3, $m=64$~MiB, $t=3$ iterations, $p=1$ lane, a 128-bit random salt, and a 64-byte output for the master-key path.
+The first half is the key-encryption key and the second half is the Schnorr seed.
+Memory hardness makes parallel GPU and ASIC guessing substantially more expensive than a fast hash, while the hybrid addressing mode combines data-independent and data-dependent memory access.
+The salt is regenerated on vault creation and on every master-password rotation, so precomputation against one salt does not transfer to another.
 
-\subsection{IND0 (base): Argon2id --- derivación de claves RFC 9106 (\texttt{crypto.Argon2KDF})}
-\paragraph{Problema.} Una contraseña humana tiene poca entropía; un adversario con
-el archivo puede probar candidatos offline. Argon2id (ganador del PHC 2015;
-RFC~9106, versión \texttt{ARGON2\_VERSION\_13}) es \textbf{memory-hard}:
-impone memoria y tiempo por intento, frustrando GPU/ASIC/FPGA y \emph{time--memory
-tradeoffs}.
+\subsection{AES-256-GCM}
+AES-256~\cite{fips197} in Galois/Counter Mode~\cite{nistgcm,mcgrew2004} provides authenticated encryption for the credential blob and for the private-key ciphertexts.
+Each encryption uses a fresh random 96-bit initialization vector and produces a 128-bit authentication tag.
+The implementation uses the JCA transformation \texttt{AES/GCM/NoPadding} and rejects keys that are not AES-256.
+For a key $K$, nonce $J_0$, and counter blocks, the ciphertext is
+\begin{equation}
+C_i = P_i \oplus E_K(\mathrm{inc}^{i}(J_0)),
+\end{equation}
+and the tag is computed with GHASH over the additional authenticated data and ciphertext.
+Any modification of the ciphertext or associated data causes tag verification to fail, which surfaces as an authentication exception rather than as corrupted plaintext.
+The critical requirement is that a key--nonce pair is never reused; the implementation generates a fresh nonce for every encryption and keeps the signature as a second integrity barrier.
 
-\paragraph{Función.} Argon2 rellena una memoria de $m$ bloques de 1 KiB en $t$
-pasadas, mezclando con la permutación \emph{Blake2b} y direccionamiento de bloques;
-la salida se extrae con H' (Blake2b extendido). Argon2id es un \textbf{híbrido}:
-la(s) primera(s) pasada(s) usan direccionamiento \emph{data-independent} (estilo
-Argon2i, resistencia a \emph{side-channel}) y las siguientes \emph{data-dependent}
-(estilo Argon2d, resistencia a GPU/ASIC y TMTO). Formalmente, en términos de la
-función interna $G$ y la memoria $\mathbf{B}$:
-\[
-  \text{Argon2id}(P, S; m, t, p, \ell) = \text{H}'\big(\mathbf{B}^{(t)}\big),\qquad
-  \mathbf{B}^{(i)} = G\big(\mathbf{B}^{(i-1)}, \mathbf{B}^{(\phi(i))}\big),
-\]
-con índice $\phi(i)$ data-independent en la primera pasada y data-dependent
-después. \textbf{Parámetros reales del código} (\texttt{Argon2KDF}):
-\texttt{ARGON2\_id}, \texttt{ARGON2\_VERSION\_13}, $m = 64 \cdot 1024$ KiB $= 64$
-MiB (\texttt{MEMORY\_KIB}), $t = 3$ (\texttt{ITERATIONS}), $p = 1$
-(\texttt{PARALLELISM}), salt $= 16$ bytes (\texttt{SALT\_LENGTH\_BYTES}), salida
-$\ell = 64$ bytes en este proyecto (llave simple $\ell=32$ existe en
-\texttt{deriveKey} de 32 bytes; \texttt{UsuarioMaestro.MASTER\_KEY\_LENGTH\_BYTES}$=64$).
+\subsection{RSA-3072 OAEP-SHA256 key encapsulation}
+The data-encryption key is encapsulated with RSA-3072 and OAEP~\cite{rfc8017,bellare1994}.
+The implementation fixes both the OAEP digest and MGF1 to SHA-256, uses a 3072-bit modulus, and encodes the 32-byte data-encryption key into a 384-byte RSA block.
+OAEP provides randomized encryption and strict padding validation, avoiding the padding-oracle weaknesses associated with PKCS~\#1 v1.5.
+The public key is stored in X.509 form, and the private key is stored as PKCS~\#8 ciphertext under the key-encryption key.
+This construction is a key-encapsulation mechanism in the practical sense: a fresh symmetric key is generated, wrapped under the public key, and later recovered only after the user has authenticated and decrypted the private key.
+The data-encryption key is the session key for bulk data, and it is distinct from the master-derived key-encryption key.
+Bulk credentials are not encrypted directly with the public key because RSA-OAEP is slow and can encrypt only a small payload; the 32-byte session key protects the bulk data instead.
+Decapsulation recovers the session key, and AES-GCM then recovers the credential message.
+The capstone maps this construction to the IND1 key-encapsulation evidence.
 
-\paragraph{Separación de dominios.} La salida de 512 bits se parte en dos mitades
-independientes con propósitos disjuntos, evitando reutilizar el mismo material
-criptográfico para cifrado y autenticación:
-\[
-  K_{\text{KEK}} = \text{Argon2id}(P,S)_{[0..31]},\qquad
-  \text{Seed}_{\text{ZKP}} = \text{Argon2id}(P,S)_{[32..63]},
-\]
-implementado en \texttt{UsuarioMaestro} (\texttt{KEK\_LENGTH\_BYTES}$=32$,
-\texttt{secretFromMaster}) y \texttt{SchnorrZKP.deriveSecret}. La contraseña
-nunca se convierte a \texttt{String}; se acepta como \texttt{char[]} y el llamador
-la borra. Salt aleatorio de 128 bits (\texttt{SecureRandom}) por usuario y por
-rotación. No se almacena ningún hash de contraseña.
+\subsection{Ed25519 signatures}
+The vault payload is signed with Ed25519~\cite{rfc8032,bernstein2011} over a canonical, compact JSON encoding.
+The signed data includes the user record, the encapsulated data-encryption key, the credentials initialization vector, and the credentials ciphertext.
+The signature does not include itself, which prevents a circular dependency.
+Verification is performed before the master password is requested and again before decryption.
+Ed25519 was selected because it is deterministic, produces compact 64-byte signatures, and avoids the nonce-reuse failure mode that affects naive ECDSA implementations.
+The private signing key is protected by the key-encryption key, and the public key is carried in the payload.
+A valid signature verifies under the expected public key, and altering the payload or the signature invalidates verification.
+The capstone maps this construction to the IND2 digital-signature evidence.
 
-\subsection{Cifrado autenticado AEAD: AES-256-GCM (\texttt{crypto.VaultCipher})}
-\paragraph{Cifrado.} AES-256 en modo \textbf{Galois/Counter Mode}. Sea $K$ la
-clave de 256 bits, $J_0$ el bloque inicial derivado del \emph{nonce}, $H = E_K(0^{128})$
-la clave de autenticación. El cifrado es CTR:
-\[
-  C_i = P_i \oplus E_K(\text{inc}^{(i)}(J_0)),\qquad \text{(sin relleno; NoPadding)}.
-\]
-\paragraph{Autenticación.} Un polinomio sobre $\mathbb{F}_{2^{128}}$ (GHASH) sobre
-AAD, ciphertext y longitudes; el \emph{tag} de 128 bits es
-\[
-  T = \text{GHASH}_H(A, C, \ell_A, \ell_C) \oplus E_K(J_0),
-  \qquad \text{GHASH}_H(X) = \textstyle\sum_i X_i \cdot H^{m-i+1} \bmod (x^{128}+x^7+x^2+x+1).
-\]
-Cualquier modificación de \emph{ciphertext}/AAD hace fallar la verificación del
-tag $\Rightarrow$ \texttt{AEADBadTagException}. AEAD da confidencialidad
-\textbf{e} integridad; no hay oráculo de relleno.
-\paragraph{Nonce.} \texttt{IV\_LENGTH\_BYTES}$=12$ bytes aleatorios
-(\texttt{SecureRandom}) por cifrado; \texttt{TAG\_LENGTH\_BITS}$=128$;
-\texttt{KEY\_LENGTH\_BITS}$=256$; transformación \texttt{AES/GCM/NoPadding};
-clave exigida AES-256. \textbf{Requisito matemático de seguridad:} el \emph{nonce}
-$(K, \text{nonce})$ \textbf{nunca} debe repetirse. Reutilizar un par
-clave--nonce en GCM rompe la confidencialidad ($P_1 \oplus P_2 = C_1 \oplus C_2$)
-y permite \textbf{recuperación de $H$} y \textbf{forja de tags} (el \emph{forbidden
-attack}). Un nonce de 96 bits aleatorio es seguro hasta $\approx 2^{32}$ cifrados
-bajo la misma clave por el límite de cumpleaños; el proyecto usa nonces frescos
-en cada operación y la firma Ed25519 añade una segunda barrera de integridad.
-\paragraph{Uso.} Claves privadas PKCS\#8 bajo KEK (nonces IV separados por clave)
-y \emph{blob} de credenciales bajo DEK; \emph{char[]} convertido a UTF-8 con
-limpieza; contraseñas dentro del blob como \textbf{números UTF-16}, nunca strings.
+\subsection{Schnorr zero-knowledge authentication}
+The master-password proof uses the Schnorr identification protocol~\cite{schnorr1991} over the 2048-bit MODP Group~14 from RFC~3526~\cite{rfc3526}.
+The group has a safe prime $p$, a prime-order subgroup of order $q=(p-1)/2$, and generator $g=2$.
+The public verifier is $Y=g^{x}\bmod p$, and the private witness is $x$.
+The three-move protocol is:
+\begin{align}
+R &= g^{r} \bmod p, \\
+c &\xleftarrow{\$} \mathbb{Z}_q, \\
+s &= (r + c\,x) \bmod q .
+\end{align}
+The verifier accepts when
+\begin{equation}
+g^{s} \equiv R\,Y^{c} \pmod p .
+\end{equation}
+Completeness follows by substitution: $g^{s}=g^{r+cx}=g^{r}(g^{x})^{c}=R\,Y^{c}$.
+Soundness follows from the uniform challenge: a prover who does not know $x$ succeeds with probability at most $1/q$, and two accepting transcripts with the same commitment and different challenges reveal $x=(s-s')/(c-c')\bmod q$.
+Honest-verifier zero knowledge follows from the simulator that chooses $s$ and $c$ and sets $R=g^{s}Y^{-c}$.
+The implementation validates ranges, uses a one-shot prover session, and never reuses the commitment nonce.
+In the current CLI the prover generates its own challenge locally; a remote deployment would require the verifier to supply the challenge.
+The secret $x$ is never transmitted; the verifier receives only the commitment, the challenge, and the response, and learns nothing beyond the validity of the proof.
+The capstone maps this construction to the IND3 zero-knowledge evidence.
 
-\subsection{IND1 --- Encapsulación de claves: RSA-3072 OAEP-SHA256 (\texttt{crypto.KeyEncapsulator})}
-\paragraph{RSA.} Elija primos $p, q$; $N = pq$; $\varphi(N) = (p-1)(q-1)$
-(o $\lambda(N) = \operatorname{lcm}(p-1, q-1)$); elija $e$ con
-$\gcd(e, \lambda)=1$; calcule $d \equiv e^{-1} \pmod{\lambda}$. Cifrado/firma:
-\[
-  c = m^{e} \bmod N,\qquad m = c^{d} \bmod N,\qquad ed \equiv 1 \pmod{\lambda}.
-\]
-Seguridad = dureza de factorizar $N$ / RSA-I. \textbf{RSA-3072} (módulo de 3072
-bits, \texttt{RSA\_KEY\_SIZE\_BITS}$=3072$; $\sim$128 bits de seguridad) con
-\texttt{SecureRandom}; claves públicas X.509, privadas PKCS\#8. (El prefijo
-\texttt{RSA/ECB} en la transformación JCA es histórico: no hay encadenamiento ECB;
-OAEP cifra un único bloque.)
-\paragraph{OAEP (Bellare--Rogaway).} \emph{Optimal Asymmetric Encryption
-Padding}. Con $k_0=k_1=hLen=32$ (SHA-256), $k=384$ bytes de salida RSA-3072,
-$mLen \le k - 2k_0 - 2 = 318$; $\ell=\text{lHash}$; $PS$ ceros; $MGF1$-SHA256;
-\texttt{PSource.PSpecified.DEFAULT} ($P=\emptyset$); $G,H$ \emph{random oracles}.
-Red \emph{Feistel} de 2 rondas; semilla aleatoria de 32 bytes:
-\[
-  DB = \ell \,\|\, PS \,\|\, \mathtt{0x01} \,\|\, M,\quad
-  \text{maskedDB} = DB \oplus G(r),\quad
-  \text{maskedSeed} = r \oplus H(\text{maskedDB}),
-\]
-\[
-  EM = \mathtt{0x00} \,\|\, \text{maskedSeed} \,\|\, \text{maskedDB},\qquad
-  c = EM^{e} \bmod N.
-\]
-Validación estricta del relleno en descifrado; cualquier fallo $\Rightarrow$
-\texttt{GeneralSecurityException} (sin distinguir causas; anti-oráculo).
-OAEP alcanza \textbf{IND-CCA2} en el modelo de oráculo aleatorio frente a ataques
-de oráculo de relleno (\emph{Bleichenbacher}); PKCS\#1 v1.5 fue \textbf{descartado}.
-Digest OAEP y MGF1 ambos \textbf{SHA-256} (\texttt{OAEPParameterSpec("SHA-256","MGF1",MGF1ParameterSpec.SHA256,...)},
-\texttt{OAEPWithSHA-256AndMGF1Padding}); se fija el digest para que ningún
-proveedor caiga a SHA-1. Longitud encapsulada $=k=384$ bytes.
-\paragraph{KEM.} Un DEK aleatorio de 256 bits (\texttt{DEK\_LENGTH\_BYTES}$=32$;
-\texttt{AES}, \texttt{SecureRandom}) se envuelve bajo la clave pública KEM;
-\texttt{encapsulate}/\texttt{decapsulate}. Separar establecimiento de clave de
-cifrado de datos (\emph{key encapsulation}) permite \textbf{IND1} y cifrado
-híbrido. La jerarquía KEK/DEK separa la clave derivada de la contraseña de la
-clave que cifra los datos, habilitando la rotación barata (§\ref{sec:rot}).
-
-\subsection{IND2 --- Firmas digitales: Ed25519 RFC 8032 (\texttt{crypto.DigitalSigner})}
-\paragraph{Curva.} Curva de \textbf{Edwards torcida} sobre $\Fp$, $p = 2^{255}-19$:
-\[
-  -x^2 + y^2 = 1 + d\,x^2 y^2,\qquad d = -\tfrac{121665}{121666}.
-\]
-Orden del punto base $B$: $L = 2^{252} + 27742317777372353535851937790883648493$
-(primo); \emph{cofactor} 8; aritmética completa (sin excepciones) y constante en
-tiempo. Clave pública $A = [a]B$, 32 bytes; semilla privada 32 bytes; firma
-$(\Sigma_1=R,\Sigma_2=S)$, 64 bytes (\texttt{SIGNATURE\_LENGTH\_BYTES}$=64$;
-algoritmo JCA \texttt{Ed25519}).
-\paragraph{Firma determinista.} SHA-512 (no se necesita aleatoriedad por firma):
-\[
-  r = H(k' \,\|\, M) \bmod L,\qquad R = [r]B,\qquad
-  k = H(R \,\|\, A \,\|\, M) \bmod L,\qquad
-  S = (r + k\cdot a) \bmod L,
-\]
-con $a$ escalar secreto derivado de la semilla por hashing + \emph{clamping}.
-\textbf{Determinismo elimina la catastrófica reutilización de \emph{nonce} de
-ECDSA} (recuperación de clave privada). Verificación:
-\[
-  [S]B = R + [k]A \pmod{\text{curva}},\qquad S \in [0, L),
-\]
-firmas malformadas $\Rightarrow$ \texttt{false}; fallo de operación $\Rightarrow$
-\texttt{SecurityException}.
-\paragraph{Canonicalización y Verify-before-Decrypt.} Se firma JSON
-\emph{canónico}: Gson compacto (sin pretty print, \texttt{disableHtmlEscaping}),
-UTF-8, del \texttt{VaultPayload}. \texttt{PersistenciaBoveda.read} verifica la
-firma \textbf{antes} de cualquier descifrado; \texttt{decapsulateDek} y
-\texttt{decryptCredentials} \textbf{vuelven a verificar}. Firma ausente/vacía,
-clave ausente, \emph{payload} ausente o Base64 inválido $\Rightarrow$
-\texttt{SecurityException}. La clave de firma usada es \texttt{signingPublicKey}
-del propio \emph{payload} (ver limitación de sustitución de clave, §\ref{sec:lim}).
-El \emph{payload} canónico firmado es \texttt{usuario} + \texttt{encapsulatedDek}
-+ \texttt{credentialsIv} + \texttt{credentialsCiphertext}.
-
-\subsection{IND3 --- Prueba de conocimiento cero: Schnorr RFC 3526 Grupo 14 (\texttt{crypto.SchnorrZKP})}
-\paragraph{Grupo.} $\Fp^*$ con \textbf{primo seguro} $p$ de 2048 bits (RFC~3526
-\emph{MODP Group 14}, hex de 512 dígitos en el código; \texttt{P}); subgrupo de
-orden primo
-\[
-  q = \tfrac{p-1}{2}\ \text{primo (\texttt{Q}, 2047 bits)},\qquad g = 2\ (\texttt{G}).
-\]
-$g$ genera el subgrupo de orden $q$. \textbf{Chequeo de subgrupo} en verificación:
-\[
-  z \in [1, p-1],\qquad z^{q} \equiv 1 \pmod p\quad\Rightarrow\quad z \in \langle g\rangle .
-\]
-\paragraph{Registro.} Contraseña maestra $\to$ Argon2id $\to$ Seed $\to$
-\[
-  x = \text{Seed} \bmod q,\quad x{=}1 \text{ si } x{=}0,\qquad
-  Y = g^{x} \bmod p\ (\texttt{computeVerifier}).
-\]
-Se almacena solo $Y$ (Base64, \texttt{usuario.verifier}); \textbf{no} se almacena
-hash de contraseña. (Código: \texttt{UsuarioMaestro} usa
-\texttt{SchnorrZKP.secretFromSeed} sobre la mitad alta; existe además
-\texttt{SchnorrZKP.deriveSecret} equivalente.)
-\paragraph{Protocolo $\Sigma$ interactivo de 3 movimientos.} Con $r \xleftarrow{\$} [1, q-1]$
-(\texttt{randomInRange}, rechazo; \texttt{SecureRandom}) y reto $c \xleftarrow{\$} [1, q-1]$
-(\texttt{generateChallenge}; verificación acepta $[0,q)$):
-\begin{center}
-\begin{tabular}{@{}ll@{}}
-\toprule
-Paso & Mensaje \\
-\midrule
-1. Compromiso (Prover $\to$ Verifier) & $R = g^{r} \bmod p$ \\
-2. Reto (Verifier $\to$ Prover) & $c \in \Zq^*$ \\
-3. Respuesta (Prover $\to$ Verifier) & $s = (r + c\cdot x) \bmod q$ \\
-\midrule
-Verificación & $g^{s} \equiv R \cdot Y^{c} \pmod p$ \\
-\bottomrule
+\begin{table}[!t]
+\caption{Cryptographic parameters used by the implementation.}
+\label{tab:parameters}
+\centering
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{1.35in}>{\raggedright\arraybackslash}p{1.75in}@{}}
+\hline
+Component & Parameter \\
+\hline
+Argon2id & $m=64$~MiB, $t=3$, $p=1$, salt 128 bits \\
+Master derivation & 64-byte output, split into KEK and seed \\
+AES-GCM & AES-256, 96-bit nonce, 128-bit tag \\
+RSA-OAEP & 3072-bit modulus, SHA-256, MGF1-SHA256 \\
+Ed25519 & 32-byte public key, 64-byte signature \\
+Schnorr group & RFC 3526 Group 14, 2048-bit $p$ \\
+Schnorr challenge & Uniform in $\mathbb{Z}_q$ \\
+Vault encoding & UTF-8 JSON with Base64 fields \\
+\hline
 \end{tabular}
-\end{center}
-\texttt{ProverSession} es \emph{one-shot}: \texttt{respond} puede llamarse una vez
-(\texttt{IllegalStateException}); \textbf{nunca se reutiliza el nonce $r$}; rangos
-validados; comparación constante \texttt{MessageDigest.isEqual}. En
-\texttt{UsuarioMaestro.authenticate}/\texttt{unlock} el prover genera su propio
-reto (en despliegues con verificador remoto el reto debe ser del verificador);
-\texttt{unlock} solo descifra las claves privadas si la prueba verifica.
-\paragraph{Propiedades formales.}
-\begin{itemize}
-  \item \textbf{Completitud.} Si el prover conoce $x$, verifica:
-    $g^{s} = g^{r+cx} = g^{r}(g^{x})^{c} = R\,Y^{c} \pmod p$.\;\checkmark
-  \item \textbf{Solidez (Soundness).} Si $Y$ no es $g^{x}$ del prover, la
-    probabilidad de pasar es $\le 1/q$ (\emph{knowledge error} $1/q$; reto
-    uniforme independiente). Un \emph{extractor} obtiene $x$ de dos transcripciones
-    con mismo $R$ y retos $c \neq c'$:
-    \[
-      x = (s - s')\,(c - c')^{-1} \bmod q .
-    \]
-    Imposible forjar con contraseña incorrecta (\emph{impersonation rejected}).
-  \item \textbf{Conocimiento cero (HVZK).} Para verificador honesto existe un
-    \emph{simulador} que produce transcripciones indistinguibles sin conocer $x$:
-    elige $s \xleftarrow{\$} \Zq$, $c \xleftarrow{\$} \Zq$ y fija
-    $R = g^{s}Y^{-c} \bmod p$; la distribución coincide. Nada se filtra de $x$
-    ni de la contraseña; $Y$ es independiente del reto.
-\end{itemize}
+\end{table}
 
-\section{Flujos operativos}
+\section{Operational Flows and Hardening}\label{sec:operations}
 
-\subsection{Registro}
-Generar salt 128 bits; Argon2id $\ell=64$; KEK + Seed; $x, Y$; generar par RSA-3072
-KEM y par Ed25519; cifrar ambas privadas con AES-256-GCM bajo KEK (nonces IV
-frescos, Base64); generar DEK 256 bits; envolver DEK con OAEP; construir
-\texttt{payload}; firmar Ed25519; escribir atómicamente.
+\subsection{Registration, login, save, and rotation}
+Registration generates a salt, derives the key-encryption key and Schnorr seed, computes $Y$, creates the RSA and Ed25519 key pairs, encrypts both private keys under the key-encryption key, generates a random data-encryption key, encapsulates it, signs the payload, and writes the vault atomically.
+Login reads and verifies the file signature before prompting for the master password.
+The password is limited to three attempts, the Schnorr proof is executed, the key-encryption key is derived, the private keys are decrypted, the data-encryption key is decapsulated, and the credentials are decrypted only after authentication succeeds.
+Saving re-serializes the credentials, encrypts them with a fresh nonce, re-wraps the data-encryption key, re-signs the canonical payload, and writes through a temporary file.
 
-\subsection{Login}
-\texttt{PersistenciaBoveda.read}: leer UTF-8; validar estructura; \textbf{verificar
-firma antes de pedir contraseña}. Hasta 3 intentos (\texttt{MAX\_LOGIN\_ATTEMPTS}$=3$);
-contraseña no vacía; \texttt{Gestor.desbloquear}; ZKP; derivar KEK; descifrar
-RSA/Ed25519 (PKCS\#8); descapsular DEK; descifrar credenciales; \texttt{SecurityException}
-$\Rightarrow$ intento fallido; borrar contraseña; tras 3 fallos \texttt{SecurityException}.
-Entrada segura \texttt{System.console().readPassword()} con \emph{fallback}
-\texttt{Scanner} (nota: puede hacer eco sin consola).
+Master-password rotation authenticates the old password, generates a new salt, derives a new key-encryption key and seed, re-encrypts the same RSA and Ed25519 private keys, recomputes $Y$, and re-wraps the same data-encryption key.
+The credentials initialization vector and ciphertext are preserved byte for byte, so rotation does not touch the potentially large credentials blob.
+The new password takes effect immediately and the old password no longer authenticates.
 
-\subsection{Guardado / persistencia}
-Serializar credenciales UTF-8 (\texttt{char[]} como códigos numéricos UTF-16;
-Gson compacto); AES-256-GCM bajo DEK (nonce 96 bits fresco); re-envolver DEK con
-OAEP; firmar payload canónico Ed25519; escribir \textbf{temporal + rename atómico}
-(\texttt{Files.createTempFile} en el mismo directorio; \texttt{ATOMIC\_MOVE} +
-\texttt{REPLACE\_EXISTING}; fallback no atómico si no soportado; limpiar temporal).
-Archivo UTF-8. (El README menciona permisos propietario-único en POSIX; en el
-código inspeccionado no se fijan permisos explícitos vía
-\texttt{PosixFilePermission}; ver §\ref{sec:lim}.)
-Cada credencial añadida se guarda inmediatamente; opción 0 sale sin guardar.
+\subsection{Memory hygiene}
+Secrets are represented as \texttt{char[]} or \texttt{byte[]}, not as \texttt{String}, and \texttt{SecretWiper} performs best-effort zeroization with \texttt{Arrays.fill}.
+Passwords are wiped after derivation, after credential insertion, after clipboard transfer, and when the vault is locked.
+The data-encryption key, private-key references, and decrypted credentials are dropped by \texttt{Gestor.lock()}.
+A JVM shutdown hook also locks the vault and closes the clipboard service so that a normal exit, a security error, or a caught exception does not leave the session intentionally unlocked.
+The CLI reads passwords with \texttt{Console.readPassword()} when a terminal is attached and falls back to a line-based scanner otherwise.
+The fallback can echo input and creates an unavoidable transient \texttt{String}; this limitation is documented rather than hidden.
 
-\subsection{Rotación de contraseña maestra}\label{sec:rot}
-Verificar contraseña actual con ZKP; \textbf{nuevo salt} 128 bits; Argon2id
-nueva contraseña $\ell=64$; nueva KEK + Seed; re-cifrar \textbf{las mismas} claves
-privadas RSA/Ed25519 bajo nueva KEK; recalcular $Y$; \textbf{re-envolver el mismo
-DEK} bajo la \emph{misma} clave pública KEM; re-firmar; \textbf{mantener
-\texttt{credentialsIv} y \texttt{credentialsCiphertext} byte a byte}
-(\texttt{PersistenciaBoveda.rewrap}); re-escribir atómicamente. La contraseña
-antigua deja de funcionar. Claves públicas inalteradas. El \emph{blob} de credenciales
-no se re-cifra (eficiencia y simplicidad; ver §\ref{sec:lim}).
+\subsection{Wayland clipboard workflow}
+The CLI no longer prints generated or viewed passwords to standard output.
+Instead, it calls a clipboard abstraction whose production implementation targets Wayland through \texttt{wl-copy}~\cite{wlclipboard}.
+Before copying, it checks that \texttt{WAYLAND\_DISPLAY} is set and non-empty and that \texttt{wl-copy} is executable in \texttt{PATH}.
+The secret is encoded to UTF-8 and written directly to the child process's standard input, never passed as a command-line argument, so it does not appear in \texttt{ps} or \texttt{/proc/<pid>/cmdline}.
+The source character buffer is wiped immediately after the stream is closed.
 
-\subsection{Formato de la bóveda}
-JSON UTF-8 \texttt{boveda.json}; Base64. Ver README para ejemplo abreviado. Campos:
-\texttt{salt}, \texttt{verifier}, \texttt{kemPublicKey}, \texttt{kemPrivateKeyIv},
-\texttt{kemPrivateKeyCiphertext}, \texttt{signingPublicKey},
-\texttt{signingPrivateKeyIv}, \texttt{signingPrivateKeyCiphertext},
-\texttt{nombreDeUsuario}, \texttt{encapsulatedDek}, \texttt{credentialsIv},
-\texttt{credentialsCiphertext}, \texttt{signature}. Firma sobre JSON canónico del
-\emph{payload} (no incluye \texttt{signature}).
+The service schedules a daemon task that executes \texttt{wl-copy --clear} after 20 seconds and replaces the pending task when a new password is copied.
+Closing the service clears the clipboard immediately and cancels the timer, which avoids keeping a background thread alive during CLI shutdown.
+If Wayland or \texttt{wl-copy} is unavailable, the command reports a non-secret error and does not fall back to plaintext output.
+This workflow was exercised on a Fedora Sway session~\cite{sway}: the copied value was retrievable with \texttt{wl-paste}, the secret was absent from the Java and \texttt{wl-copy} command lines, and the clipboard was empty after the timeout.
+Clipboard clearing is best effort because other local applications can read the selection and clipboard managers may retain history.
 
-\subsection{Higiene de memoria}
-Secretos como \texttt{char[]}/\texttt{byte[]}; \texttt{SecretWiper} puesta a cero;
-borrado tras derivar KEK/seed; conversión UTF-8 con limpieza; claves
-\texttt{SecretKey.destroy()}; \texttt{Gestor.lock()}; contraseña nunca \texttt{String}.
-\textbf{Best-effort}: JVM puede copiar arrays; \texttt{BigInteger} ($x, r, s, Y, p, q$)
-\textbf{no} se puede asegurar a cero; destrucción de clave privada depende del
-proveedor (§\ref{sec:lim}).
+\subsection{Persistence and failure handling}
+The vault is a UTF-8 JSON document with Base64-encoded binary fields.
+The credentials themselves are serialized with a custom Gson adapter that writes \texttt{char[]} values as numeric UTF-16 code units, so the plaintext password is not materialized as a JSON string.
+The signature covers the canonical payload, and missing or malformed fields, invalid Base64, an empty signature, or an authentication failure are treated as security errors.
+The save path creates a temporary file in the target directory, writes the new document, and attempts an atomic move with replacement.
+The implementation does not explicitly set POSIX owner-only permissions, so the deployment must protect the vault directory at the operating-system level.
 
-\section{Alternativas criptográficas descartadas}
-\begin{longtable}{@{}p{4.8cm}p{5.6cm}p{3.8cm}@{}}
-\toprule
-Opción descartada & Problema & Elegida \\
-\midrule
-SHA-256 / SHA-256 con salt & Rápida, amigable GPU; bóveda robada $\Rightarrow$ adivinación masiva offline & Argon2id \\
-PBKDF2 / bcrypt / scrypt & Memory-hardness / side-channel más débiles; bcrypt trunca contraseñas largas & Argon2id \\
-AES-ECB & Determinista; filtra patrones; sin integridad & AES-256-GCM \\
-AES-CBC sin MAC & Maleable; oráculo de relleno & AES-256-GCM (AEAD) \\
-AES-GCM con nonce reutilizado & Recuperación de clave/tag catastrófica & Nonce aleatorio 96 bits fresco \\
-RSA PKCS\#1 v1.5 & Bleichenbacher / oráculo de relleno & RSA-OAEP-SHA256 \\
-ECDSA & Reutilización de nonce filtra clave; implementaciones frágiles & Ed25519 determinista \\
-Almacenar hash de contraseña & Objetivo offline equivalente a contraseña & Verificador Schnorr $Y$; sin hash \\
-JSON / Base64 en claro & Sin confidencialidad ni integridad & AES-GCM + Ed25519 \\
-\bottomrule
-\end{longtable}
+\section{Evaluation}\label{sec:evaluation}
 
-\section{Resultados de pruebas}\label{sec:tests}
-Evidencia real recogida ejecutando en este repositorio:
-\begin{lstlisting}
-mvn clean test
-...
-Tests run: 63, Failures: 0, Errors: 0, Skipped: 0
-BUILD SUCCESS
-\end{lstlisting}
-\textbf{63 tests JUnit~5, 0 fallos, 0 errores} (paquetes \texttt{crypto},
-\texttt{model}, \texttt{storage}, \texttt{security}, \texttt{cli}, \texttt{util};
-clases auxiliares como \texttt{crypto.Argon2KDFTest}, \texttt{crypto.VaultCipherTest},
-\texttt{crypto.KeyEncapsulatorTest}, \texttt{crypto.DigitalSignerTest},
-\texttt{crypto.SchnorrZKPTest}, \texttt{model.CredentialTest},
-\texttt{model.UsuarioMaestroTest}, \texttt{model.GestorTest},
-\texttt{storage.PersistenciaBovedaTest}, \texttt{security.EndToEndLifecycleTest},
-\texttt{security.AbuseScenariosTest}, CLI, etc.).
-\begin{itemize}
-  \item \textbf{crypto}: vectores/parámetros Argon2id; AES-GCM ida y vuelta y
-        rechazo de manipulación/clave incorrecta; KEM RSA-OAEP; Ed25519;
-        Schnorr y rechazo de impersonación.
-  \item \textbf{modelo}: manejo de secretos \texttt{Credential};
-        registro/ZKP/unlock \texttt{UsuarioMaestro}; ciclo \texttt{Gestor};
-        puesta a cero DEK; rotación.
-  \item \textbf{storage}: ida y vuelta; firma manipulada aborta;
-        verify-before-decrypt; fallo AEAD con DEK incorrecto.
-  \item \textbf{security}: ciclo completo + abuso.
-  \item \textbf{cli}: sesiones guionizadas, reinicio, lockout, rotación por menú.
-\end{itemize}
-\paragraph{Pruebas negativas notables.}
-Voltear 1 byte de firma Ed25519 $\Rightarrow$ \texttt{SecurityException} antes de
-descifrar; voltear 1 byte de AES-GCM $\Rightarrow$ \texttt{AEADBadTagException};
-contraseña incorrecta $\Rightarrow$ prueba \texttt{false}; DEK con RSA ajeno
-$\Rightarrow$ \texttt{GeneralSecurityException}; sustitución de clave dentro del
-payload \emph{no} detectada sin pinning (§\ref{sec:lim}).
+\subsection{Functional and negative testing}
+The repository contains 65 JUnit~5 tests executed with Maven.
+The suite covers Argon2id parameters and round trips, AES-GCM encryption and tamper rejection, RSA-OAEP encapsulation, Ed25519 signing and verification, Schnorr completeness and impersonation rejection, credential defensive copying, user registration and unlock, vault persistence, master-password rotation, the complete lifecycle, abuse scenarios, and scripted CLI sessions.
+Table~\ref{tab:tests} summarizes the coverage areas.
 
-\section{Microevidencias individuales (IND1 / IND2 / IND3)}\label{sec:micro}
-Programas independientes \texttt{evidencias.EvidenciaKEM}, \texttt{EvidenciaFirma},
-\texttt{EvidenciaZKP}; imprimen entradas, salidas y \texttt{PASS}/\texttt{FAIL};
-terminan \texttt{[RESULT] PASS}; salida \textbf{reproducible} (DEK/salt/contraseña
-fijos; vector RFC~8032; aleatoriedad no impresa). Ejecutados aquí:
-\begin{lstlisting}
-mvn exec:java -Dexec.mainClass=evidencias.EvidenciaKEM
-mvn exec:java -Dexec.mainClass=evidencias.EvidenciaFirma
-mvn exec:java -Dexec.mainClass=evidencias.EvidenciaZKP
-\end{lstlisting}
-
-\subsection*{IND1 --- KEM (salida real)}
-\begin{lstlisting}
-============================================================
- IND1 - KEM (RSA-OAEP-SHA256)
-============================================================
-[INPUT]  DEK (32 bytes): 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
-[INPUT]  DEK SHA-256:    630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd
-[OUTPUT] KEM key pair: RSA / 3072-bit modulus
-[OUTPUT] OAEP: SHA-256 digest, MGF1-SHA256
-[OUTPUT] Encapsulated DEK length: 384 bytes (OAEP randomness makes the bytes differ per run)
-[OUTPUT] Recovered DEK: 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
-[VERIFY] Recovered DEK equals input DEK: PASS
-[VERIFY] Tampered encapsulation rejected: PASS
-[VERIFY] Unrelated private key rejected: PASS
-
-[RESULT] PASS
-\end{lstlisting}
-
-\subsection*{IND2 --- Ed25519 (salida real)}
-\begin{lstlisting}
-============================================================
- IND2 - Digital Signature (Ed25519)
-============================================================
-[INPUT]  RFC 8032 TEST 1 seed (32 bytes): 9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60
-[OUTPUT] Derived public key (32 bytes): d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
-[VERIFY] Derived public key matches RFC 8032: PASS
-[OUTPUT] RFC 8032 signature (empty message): e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b
-[VERIFY] Signature matches RFC 8032 vector: PASS
-[INPUT]  Message: boveda.json|usuario=alice|credenciales=2
-[OUTPUT] Signature (64 bytes): 4893009a53525f04ba9d48730a87948d1485cf2a19effbde6397012fb18fdeb6cae380c2553eca4bf466f0e0c8f736152de5219d179c625f3a9d57974572540e
-[OUTPUT] Signature SHA-256: 1555bec5454012269cf8b8775e69b7b7a211bb891487411f5513fea83eea2e20
-[VERIFY] Valid signature accepted: PASS
-[VERIFY] One-byte signature tampering rejected: PASS
-[VERIFY] Different message rejected: PASS
-
-[RESULT] PASS
-\end{lstlisting}
-
-\subsection*{IND3 --- Schnorr ZKP (salida real)}
-\begin{lstlisting}
-============================================================
- IND3 - Schnorr Zero-Knowledge Proof (IND3)
-============================================================
-[INPUT]  Group: RFC 3526 Group 14 (p 2048 bits, q 2047 bits, g=2)
-[INPUT]  Password (fixed demo value): "demo-master-password"
-[INPUT]  Salt (16 bytes): 000102030405060708090a0b0c0d0e0f
-[OUTPUT] Secret x SHA-256:   dbb2b83a1afd8f8c1483a40769b764e92251e18b81c93a781965c847f5f09625
-[OUTPUT] Verifier Y SHA-256: e30c429a900b63a2ad1bc39f88f7fc7bb60a6622f377ffa6bf8aaaadaacc9c5a
-[VERIFY] Verifier is in the order-q subgroup: PASS
-[VERIFY] Registration is deterministic: PASS
-[OUTPUT] Commitment R, challenge c and response s generated (random nonce; values vary per run)
-[VERIFY] Valid proof accepted: PASS
-[VERIFY] Impersonation with wrong password rejected: PASS
-[VERIFY] Tampered response rejected: PASS
-
-[RESULT] PASS
-\end{lstlisting}
-
-\section{Limitaciones conocidas}\label{sec:lim}
-\begin{itemize}
-  \item \textbf{Sustitución de bóveda / clave.} La clave pública Ed25519 está
-        dentro del \emph{payload} firmado. Un atacante que reemplaza \emph{todo}
-        el archivo por otra bóveda autoconsistente no es detectado salvo
-        \emph{pinning} de clave o huella verificada fuera de banda (TOFU futuro).
-  \item \textbf{\emph{Rollback} y borrado.} Una bóveda antigua válida puede
-        restaurarse; el archivo puede borrarse (DoS). No hay contador monotónico.
-  \item \textbf{Fuga de metadatos.} Tamaño del archivo / longitud del
-        \emph{ciphertext} revela número y tamaño aproximados de credenciales.
-  \item \textbf{Borrado de memoria \emph{best-effort}.} La JVM puede copiar
-        arrays; \texttt{BigInteger} ($x,r,s$) no se puede asegurar a cero;
-        destrucción de claves depende del proveedor.
-  \item \textbf{Un usuario, local.} Sin acceso multiusuario, sincronización,
-        recuperación, auditoría, GUI ni integración de portapapeles.
-  \item \textbf{Rotación no re-cifra credenciales.} Se mantiene el mismo DEK y el
-        mismo \emph{blob}; un DEK expuesto seguiría descifrándolo (mitigado por la
-        integridad Ed25519 y por no rotar DEK; rotar DEK requeriría re-cifrar
-        todo y no está implementado).
-  \item \textbf{Permisos POSIX.} Se escribe atómicamente (temporal + rename) pero
-        el código inspeccionado no fija permisos propietario-único
-        explícitamente, pese a afirmarlo el README original; verificar
-        permisos del SO aparte.
-  \item \textbf{Autenticación local.} El reto del verificador en la
-        implementación actual es generado por el propio \emph{prover}
-        (\texttt{UsuarioMaestro.authenticate/unlock}); un despliegue con
-        verificador remoto debe emitir el reto de forma independiente para
-        sacar provecho completo de la solidez interactiva.
-  \item \textbf{No apto para producción.} Implementación docente/académica; no
-        auditada formalmente.
-\end{itemize}
-
-\section{Consideraciones legales y licencias}
-\begin{tabular}{@{}ll@{}}
-\toprule
-Componente & Licencia \\
-\midrule
-Bouncy Castle (\texttt{bcprov-jdk18on}) & Licencia tipo MIT \\
-Google Gson & Apache License 2.0 \\
-JUnit 5 (Jupiter) & Eclipse Public License 2.0 (EPL-2.0) \\
-Apache Maven & Apache License 2.0 \\
-\bottomrule
+\begin{table}[!t]
+\caption{Test coverage by area.}
+\label{tab:tests}
+\centering
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{1.25in}>{\raggedright\arraybackslash}p{1.85in}@{}}
+\hline
+Area & Main checks \\
+\hline
+Crypto & Known-answer and round-trip tests; wrong-key and tamper rejection \\
+Model & Credential copying; registration, unlock, lock, and rotation \\
+Storage & Save/load, signature verification, wrong DEK rejection \\
+Security & End-to-end lifecycle and abuse scenarios \\
+CLI & Scripted sessions, lockout, rotation, clipboard copy without plaintext \\
+Utility & Password generation shape and count validation \\
+\hline
 \end{tabular}
+\end{table}
 
-\bigskip
-\noindent
-Todas las dependencias utilizadas son de código abierto y compatibles con fines
-académicos y comerciales, respetando sus respectivos avisos de atribución y
-copyright. El uso de primitivas criptográficas estándar (AES-256, RSA-3072,
-Ed25519, Argon2id) tiene fines estrictamente educativos; en caso de distribución
-internacional de software con cifrado fuerte, deben considerarse las
-regulaciones locales de exportación e importación criptográfica aplicables.
+Negative tests include flipping one byte of the Ed25519 signature, which produces a security exception before decryption; flipping one byte of AES-GCM ciphertext, which produces an authentication failure; supplying an incorrect master password, which produces an invalid proof; and decapsulating with an unrelated RSA private key, which fails.
+The CLI tests use a fake clipboard implementation and assert that neither generated nor viewed passwords appear in standard output or standard error.
+A dedicated failure test verifies that an unavailable clipboard produces a non-secret error rather than a plaintext fallback.
+
+\subsection{Micro-evidence execution}
+The three standalone evidence programs were executed from the compiled classes, and each printed \texttt{[RESULT] PASS}.
+\texttt{EvidenciaKEM} recovers the DEK, rejects a tampered encapsulation, and rejects an unrelated private key.
+\texttt{EvidenciaFirma} matches the RFC~8032 test vector, accepts a valid signature, and rejects one-byte signature tampering and a different message.
+\texttt{EvidenciaZKP} accepts a valid proof and rejects impersonation with a wrong password and a tampered response.
+These results support the IND1--IND3 mapping in Section~\ref{sec:rubric}.
+
+\subsection{Operational verification}
+The Maven build was executed with \texttt{mvn verify}.
+The result was 65 tests with zero failures, zero errors, and zero skipped tests, followed by successful JAR packaging.
+The clipboard path was additionally checked in a real Wayland session: a dummy secret was copied, read back with \texttt{wl-paste}, found absent from process command lines, and observed to disappear after the 20-second timeout.
+Closing the clipboard service immediately cleared the selection.
+Missing \texttt{WAYLAND\_DISPLAY} and a missing \texttt{wl-copy} binary both produced explicit error messages.
+
+\subsection{Limitations}
+The design is not formally verified and does not claim production-grade assurance.
+Java cannot guarantee that every copy of a secret is erased, because the garbage collector, the JIT, the operating system, and device memory may retain copies; \texttt{SecretWiper} is best effort.
+The Schnorr implementation uses \texttt{BigInteger}, whose internal arrays cannot be explicitly zeroized.
+Private-key destruction depends on the provider's \texttt{Destroyable} implementation.
+The vault does not pin the signing public key: an attacker who can replace the entire payload, including the public key and signature, can produce a self-consistent replacement, so authenticity against full-file substitution requires an external trust anchor.
+The current Schnorr session lets the prover generate the challenge locally, which is appropriate for a local verifier but not for a remote verifier.
+The vault file relies on operating-system permissions rather than explicit POSIX mode changes.
+Clipboard contents are visible to other local applications, and clearing cannot defeat clipboard history or a compromised endpoint.
+Finally, the system does not protect against a compromised runtime, debugger, memory scraper, swap, or keylogger.
+
+\section{Conclusion}\label{sec:conclusion}
+This paper documented a local single-user password manager that combines Argon2id, AES-256-GCM, RSA-3072 OAEP-SHA256, Ed25519, and a Schnorr zero-knowledge proof in a layered Java~21 implementation.
+The key hierarchy separates password-derived material from the data-encryption key, which makes master-password rotation efficient while preserving the encrypted credential blob.
+Signature-first loading, authenticated encryption, defensive copying, and best-effort zeroization provide a coherent security baseline for an academic system.
+The CLI hardening removes plaintext password output and replaces it with a timed Wayland clipboard workflow that writes through standard input, avoids process-argument exposure, and clears the selection on timeout or exit.
+The 65-test suite and the operational checks provide reproducible evidence for the main functional and negative properties.
+The report also maps the prototype to the three individual micro-evidences and the capstone requirements, and it records the licensing and legal considerations that apply to redistribution and credential data.
+Future work should add external public-key pinning, a verifier-supplied Schnorr challenge, explicit file permissions, and a formal analysis of the protocol and key hierarchy.
+
+\bibliographystyle{IEEEtran}
+\bibliography{reporte}
 
 \end{document}
